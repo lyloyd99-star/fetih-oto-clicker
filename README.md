@@ -1,0 +1,1 @@
+# fetih-oto-clicker
