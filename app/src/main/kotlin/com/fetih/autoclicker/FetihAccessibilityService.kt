@@ -5,52 +5,37 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 
 class FetihAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
-    private var lastHandledCode: String? = null
     private var isExecuting = false
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        val prefs = getSharedPreferences("fetih_profiles", Context.MODE_PRIVATE)
-        val isRunning = prefs.getBoolean("running", false)
-        if (!isRunning || isExecuting) return@OnPrimaryClipChangedListener
-
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
-        if (clipText.isNullOrEmpty() || clipText == lastHandledCode) return@OnPrimaryClipChangedListener
-
-        val profile = prefs.getString("active_profile", "P1") ?: "P1"
-        val inX = prefs.getString("${profile}_in_x", "")?.toFloatOrNull()
-        val inY = prefs.getString("${profile}_in_y", "")?.toFloatOrNull()
-        val okX = prefs.getString("${profile}_ok_x", "")?.toFloatOrNull()
-        val okY = prefs.getString("${profile}_ok_y", "")?.toFloatOrNull()
-
-        if (inX == null || inY == null || okX == null || okY == null) return@OnPrimaryClipChangedListener
-
-        lastHandledCode = clipText
-        isExecuting = true
-
-        // 1. Hedef giriş alanına tıkla ve kodu yapıştır
-        tapAt(inX, inY) {
-            handler.postDelayed({
-                performPasteOnFocusedNode()
-                // 2. Onay butonuna 5 kez bas
-                tapRepeat(okX, okY, 5, 160) {
-                    isExecuting = false
-                }
-            }, 250)
-        }
+        handleClipboardChange()
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.removePrimaryClipChangedListener(clipListener)
         cm.addPrimaryClipChangedListener(clipListener)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            handleClipboardChange()
+        }
+    }
+
+    override fun onInterrupt() {
+        handler.removeCallbacksAndMessages(null)
+        isExecuting = false
     }
 
     override fun onDestroy() {
@@ -60,44 +45,123 @@ class FetihAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
-    override fun onInterrupt() = Unit
+    private fun handleClipboardChange() {
+        if (isExecuting) return
 
-    private fun performPasteOnFocusedNode() {
-        val target = rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
-        target?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_PASTE)
+        val prefs = getSharedPreferences("fetih_profiles", Context.MODE_PRIVATE)
+        val running = prefs.getBoolean("running", false)
+        if (!running) return
+
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val primary = cm.primaryClip
+        if (primary == null || primary.itemCount == 0) return
+
+        val code = primary.getItemAt(0).coerceToText(this)?.toString()?.trim() ?: ""
+        if (code.isEmpty()) return
+
+        val lastConsumed = prefs.getString("last_consumed_clip", "") ?: ""
+        if (code == lastConsumed) return
+
+        val profile = prefs.getString("active_profile", "P1") ?: "P1"
+        val inX = prefs.getString("${profile}_in_x", null)?.toFloatOrNull() ?: return
+        val inY = prefs.getString("${profile}_in_y", null)?.toFloatOrNull() ?: return
+        val okX = prefs.getString("${profile}_ok_x", null)?.toFloatOrNull() ?: return
+        val okY = prefs.getString("${profile}_ok_y", null)?.toFloatOrNull() ?: return
+
+        prefs.edit().putString("last_consumed_clip", code).apply()
+        isExecuting = true
+
+        tapAt(inX, inY) {
+            handler.postDelayed({
+                pasteIntoFocusedOrAt(code, inX, inY)
+                handler.postDelayed({
+                    tapFiveTimes(okX, okY, 0) {
+                        isExecuting = false
+                    }
+                }, 140L)
+            }, 140L)
+        }
     }
 
-    private fun tapRepeat(x: Float, y: Float, times: Int, intervalMs: Long, onDone: () -> Unit) {
-        if (times <= 0) {
-            onDone()
+    private fun pasteIntoFocusedOrAt(code: String, fallbackX: Float, fallbackY: Float) {
+        val focusNode = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focusNode != null) {
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, code)
+            }
+            val setOk = focusNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!setOk) {
+                focusNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+            focusNode.recycle()
             return
         }
-        val prefs = getSharedPreferences("fetih_profiles", Context.MODE_PRIVATE)
-        if (!prefs.getBoolean("running", false)) {
+
+        val root = rootInActiveWindow ?: return
+        val editNode = findEditableNode(root)
+        if (editNode != null) {
+            editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, code)
+            }
+            val setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!setOk) {
+                editNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
+            editNode.recycle()
+        } else {
+            tapAt(fallbackX, fallbackY) {}
+        }
+    }
+
+    private fun findEditableNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (node.isEditable) return node
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val found = findEditableNode(child)
+            if (found != null) {
+                if (found != child) child.recycle()
+                return found
+            }
+            child.recycle()
+        }
+        return null
+    }
+
+    private fun tapFiveTimes(x: Float, y: Float, count: Int, onDone: () -> Unit) {
+        if (count >= 5) {
             onDone()
             return
         }
         tapAt(x, y) {
             handler.postDelayed({
-                tapRepeat(x, y, times - 1, intervalMs, onDone)
-            }, intervalMs)
+                tapFiveTimes(x, y, count + 1, onDone)
+            }, 65L)
         }
     }
 
     private fun tapAt(x: Float, y: Float, onComplete: () -> Unit) {
-        val path = Path().apply { moveTo(x, y) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
-            .build()
-        dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                onComplete()
-            }
+        val path = Path().apply {
+            moveTo(x, y)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 35L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                onComplete()
-            }
-        }, null)
+        val dispatched = dispatchGesture(
+            gesture,
+            object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    onComplete()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    onComplete()
+                }
+            },
+            null
+        )
+        if (!dispatched) {
+            onComplete()
+        }
     }
 }
